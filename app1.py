@@ -104,7 +104,7 @@ def check_password():
 
 
 # ==========================================
-# 4. ＠ポケット API 連携（自動採番 field-2 対応・前後5件抽出）
+# 4. ＠ポケット API 連携（先頭ゼロ対応・前後5件抽出）
 # ==========================================
 def clean_val(val) -> str:
     if val is None:
@@ -131,7 +131,6 @@ def parse_number(val_str):
 
 
 def extract_record_id(item: dict, rec_body: dict) -> str:
-    """APIレスポンスの各種IDキー候補からレコードIDを取り出す"""
     for src in (rec_body, item):
         if not isinstance(src, dict):
             continue
@@ -143,13 +142,11 @@ def extract_record_id(item: dict, rec_body: dict) -> str:
 
 
 def extract_order_numeric(order_str: str) -> int | None:
-    """受注番号文字列から数値を抽出（数字がない場合は None）"""
     digits = "".join(ch for ch in clean_val(order_str) if ch.isdigit())
     return int(digits) if digits else None
 
 
 def sort_key_order_no(rec: dict):
-    """受注番号 field-2 の数値が大きい順（降順）で並べるためのキー"""
     raw = clean_val(rec.get("field-2", ""))
     num = extract_order_numeric(raw)
     rec_id_str = clean_val(rec.get("_recordId", ""))
@@ -179,39 +176,18 @@ def _parse_response_records(data: dict) -> list[dict]:
     return parsed
 
 
-def _query_records_safe(url: str, headers: dict, where_expr: str, low_num: int, high_num: int, limit: int = 100) -> list[dict]:
-    """
-    自動採番フィールド（field-2）向けに安全なクエリを組み立てて取得する。
-    数値リテラル -> 文字列クォート -> order by なしの順でフォールバック。
-    """
-    queries_to_try = [
-        f"{where_expr} order by field-2 desc limit {limit} offset 0",
-        f"{where_expr} limit {limit} offset 0",
-    ]
-
-    last_err = ""
-    for q in queries_to_try:
-        resp = requests.get(url, headers=headers, params={"query": q}, timeout=20)
-        if resp.status_code == 200:
-            return _parse_response_records(resp.json())
-        last_err = f"APIエラー ({resp.status_code}): {resp.text}"
-
-    # 数値リテラルで失敗した場合、文字列クォート版も試す
-    quoted_expr = f'field-2 >= "{low_num}" and field-2 <= "{high_num}"'
-    for q in [f"{quoted_expr} order by field-2 desc limit {limit} offset 0", f"{quoted_expr} limit {limit} offset 0"]:
-        resp = requests.get(url, headers=headers, params={"query": q}, timeout=20)
-        if resp.status_code == 200:
-            return _parse_response_records(resp.json())
-        last_err = f"APIエラー ({resp.status_code}): {resp.text}"
-
-    raise RuntimeError(last_err)
+def _run_query(url: str, headers: dict, query_str: str) -> list[dict]:
+    resp = requests.get(url, headers=headers, params={"query": query_str}, timeout=20)
+    if resp.status_code == 200:
+        return _parse_response_records(resp.json())
+    return []
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def search_surrounding_records(target_order: str, window: int = 5):
     """
-    自動採番フィールド field-2 の数値範囲（>= / <=）で前後レコードを取得し、
-    受注番号の降順で前後 window 件（計最大 11 件）を返す。
+    先頭ゼロ（例: 030352）や数値表記（例: 30352）に対応して対象レコードを検索し、
+    その周辺（前後 window 件）を抽出して受注番号降順で返す。
     """
     q_clean = target_order.strip()
     if not q_clean:
@@ -220,23 +196,46 @@ def search_surrounding_records(target_order: str, window: int = 5):
     if not POCKET_API_KEY:
         raise RuntimeError("Secrets に [pocket] api_key が設定されていません。")
 
-    target_num = extract_order_numeric(q_clean)
-    if target_num is None:
-        raise ValueError("自動採番フィールド（field-2）の検索には数字の受注番号を入力してください。")
-
     url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records"
     headers = {
         "X-At-Pocket-API-Key": POCKET_API_KEY,
         "Accept": "application/json",
     }
 
-    # 欠番を考慮して少し広め（±15）に取得し、ソート後に前後 window 件を切り出す
-    pad = max(window * 3, 15)
-    low_num = max(0, target_num - pad)
-    high_num = target_num + pad
+    target_num = extract_order_numeric(q_clean)
+    candidates = []
 
-    where_expr = f"field-2 >= {low_num} and field-2 <= {high_num}"
-    candidates = _query_records_safe(url, headers, where_expr, low_num, high_num, limit=100)
+    # 1) 完全一致（入力文字列そのまま／数値文字列）を優先取得
+    exact_queries = [f'field-2 = "{q_clean}"']
+    if target_num is not None:
+        exact_queries.append(f"field-2 = {target_num}")
+        exact_queries.append(f'field-2 = "{target_num}"')
+
+    for eq in exact_queries:
+        found = _run_query(url, headers, f"{eq} limit 20 offset 0")
+        if found:
+            candidates.extend(found)
+            break
+
+    # 2) ヒットしたレコードの recordId や番号を基準に周辺を取得
+    if candidates and target_num is not None:
+        low_n = max(0, target_num - 20)
+        high_n = target_num + 20
+        for rq in [
+            f"field-2 >= {low_n} and field-2 <= {high_n} order by field-2 desc limit 100 offset 0",
+            f"field-2 >= {low_n} and field-2 <= {high_n} limit 100 offset 0",
+            f'field-2 >= "{low_n}" and field-2 <= "{high_n}" limit 100 offset 0',
+        ]:
+            more = _run_query(url, headers, rq)
+            if more:
+                candidates.extend(more)
+                break
+
+    # 3) 完全一致が取れなかった場合、最新100件から照合
+    if not candidates:
+        candidates = _run_query(url, headers, "order by Id desc limit 100 offset 0")
+        if not candidates:
+            candidates = _run_query(url, headers, "limit 100 offset 0")
 
     # 重複除外
     seen = set()
@@ -248,24 +247,26 @@ def search_surrounding_records(target_order: str, window: int = 5):
         seen.add(key)
         unique_recs.append(r)
 
-    # 受注番号（数値）が高い順（降順）に並べる
-    unique_recs.sort(key=sort_key_order_no, reverse=True)
-
     if not unique_recs:
         return [], 0
 
-    # 指定番号に最も近い中心レコードを特定
+    unique_recs.sort(key=sort_key_order_no, reverse=True)
+
+    # 中心レコードを特定
     center_idx = None
     for idx, r in enumerate(unique_recs):
-        if extract_order_numeric(r.get("field-2", "")) == target_num:
+        if clean_val(r.get("field-2", "")) == q_clean:
             center_idx = idx
             break
 
+    if center_idx is None and target_num is not None:
+        for idx, r in enumerate(unique_recs):
+            if extract_order_numeric(r.get("field-2", "")) == target_num:
+                center_idx = idx
+                break
+
     if center_idx is None:
-        center_idx = min(
-            range(len(unique_recs)),
-            key=lambda i: abs((extract_order_numeric(unique_recs[i].get("field-2", "")) or 0) - target_num),
-        )
+        return [], 0
 
     start_idx = max(0, center_idx - window)
     end_idx = min(len(unique_recs), center_idx + window + 1)
@@ -816,7 +817,7 @@ def main():
         order_query = st.text_input(
             "受注番号を入力（前後5件を表示）",
             value=url_ord,
-            placeholder="例: 12345",
+            placeholder="例: 030352",
         )
         if st.button("🔄 再検索（キャッシュ更新）", type="primary", use_container_width=True):
             st.cache_data.clear()
