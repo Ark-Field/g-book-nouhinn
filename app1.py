@@ -5,6 +5,7 @@ import urllib.request
 from datetime import date
 
 import openpyxl
+from openpyxl.cell import MergedCell
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.pagebreak import Break
@@ -174,7 +175,6 @@ def search_pocket_records(order_query: str = ""):
         params = {"query": " ".join(q_parts)}
 
         resp = requests.get(url, headers=headers, params=params, timeout=20)
-        # order by field-2 が環境によって非対応の場合は order by なしでフォールバック
         if resp.status_code != 200:
             fallback_parts = []
             if where_clause:
@@ -206,7 +206,6 @@ def search_pocket_records(order_query: str = ""):
             break
         offset += limit
 
-    # 重複除外（_recordId 基準）
     seen_ids = set()
     unique_records = []
     for r in parsed_records:
@@ -217,7 +216,6 @@ def search_pocket_records(order_query: str = ""):
             seen_ids.add(rid)
         unique_records.append(r)
 
-    # 受注番号 field-2 の数値が高い順にソート
     unique_records.sort(key=sort_key_order_no, reverse=True)
     return unique_records
 
@@ -225,7 +223,6 @@ def search_pocket_records(order_query: str = ""):
 def extract_delivery_subtable_rows(record: dict):
     """
     サブテーブル field-76 から、区分（field-76_8）が「納品」の明細のみを抽出する。
-    成功事例準拠：item.get("record", item) から各フィールドを取得。
     """
     raw_sub = record.get("field-76", [])
     if isinstance(raw_sub, dict):
@@ -251,18 +248,18 @@ def extract_delivery_subtable_rows(record: dict):
         items.append(
             {
                 "kubun": kubun,
-                "date": clean_val(r_body.get("field-76_1", "")),         # 日付
-                "item_name": clean_val(r_body.get("field-76_2", "")),    # 品名
-                "bundles": clean_val(r_body.get("field-76_13", "")),     # 結束数
-                "pieces": clean_val(r_body.get("field-76_14", "")),      # 本数
-                "copies": clean_val(r_body.get("field-76_4", "")),       # 部数
-                "unit_price": clean_val(r_body.get("field-76_5", "")),   # 単価
-                "amount_raw": amt_raw,                                   # 金額
+                "date": clean_val(r_body.get("field-76_1", "")),
+                "item_name": clean_val(r_body.get("field-76_2", "")),
+                "bundles": clean_val(r_body.get("field-76_13", "")),
+                "pieces": clean_val(r_body.get("field-76_14", "")),
+                "copies": clean_val(r_body.get("field-76_4", "")),
+                "unit_price": clean_val(r_body.get("field-76_5", "")),
+                "amount_raw": amt_raw,
                 "amount_num": amt_num if amt_num is not None else 0,
-                "dest_name": clean_val(r_body.get("field-76_10", "")),   # 納品先名
-                "addr1": clean_val(r_body.get("field-76_15", "")),       # 住所1
-                "addr2": clean_val(r_body.get("field-76_16", "")),       # 住所2
-                "note": clean_val(r_body.get("field-76_3", "")),         # 摘要
+                "dest_name": clean_val(r_body.get("field-76_10", "")),
+                "addr1": clean_val(r_body.get("field-76_15", "")),
+                "addr2": clean_val(r_body.get("field-76_16", "")),
+                "note": clean_val(r_body.get("field-76_3", "")),
             }
         )
     return items
@@ -447,7 +444,7 @@ def generate_pdf_bytes(header_info, items):
 
 
 # ==========================================
-# 6. Excel 生成（OpenPyXL：A4縦 1ページ収まり・罫線・フォント整形）
+# 6. Excel 生成（OpenPyXL：A4縦 1ページ収まり・MergedCell安全処理）
 # ==========================================
 def build_excel_slip_block(ws, start_row, is_receipt, header_info, page_items, is_last_page, total_amount, page_idx, total_pages):
     font_title = Font(name="Meiryo UI", size=13, bold=True)
@@ -462,88 +459,141 @@ def build_excel_slip_block(ws, start_row, is_receipt, header_info, page_items, i
     med = Side(border_style="medium", color="000000")
     dotted = Side(border_style="dotted", color="666666")
 
+    def set_cell_safe(row_idx, col_idx, val=None, font=None, fill=None, border=None, alignment=None, num_format=None):
+        cell = ws.cell(row=row_idx, column=col_idx)
+        if val is not None and not isinstance(cell, MergedCell):
+            cell.value = val
+        if font is not None:
+            cell.font = font
+        if fill is not None:
+            cell.fill = fill
+        if border is not None:
+            cell.border = border
+        if alignment is not None:
+            cell.alignment = alignment
+        if num_format is not None and not isinstance(cell, MergedCell):
+            cell.number_format = num_format
+        return cell
+
     r = start_row
+    # 1行目：タイトル＆ページ番号
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=7)
-    ws.cell(r, 1, "受 領 書" if is_receipt else "納 品 書").font = font_title
-    ws.cell(r, 1).alignment = Alignment(horizontal="center", vertical="center")
-    ws.cell(r, 8, f"Page {page_idx}/{total_pages}").font = font_small
-    ws.cell(r, 8).alignment = Alignment(horizontal="right", vertical="center")
+    set_cell_safe(
+        r, 1,
+        val="受 領 書" if is_receipt else "納 品 書",
+        font=font_title,
+        alignment=Alignment(horizontal="center", vertical="center"),
+    )
+    set_cell_safe(
+        r, 8,
+        val=f"Page {page_idx}/{total_pages}",
+        font=font_small,
+        alignment=Alignment(horizontal="right", vertical="center"),
+    )
     ws.row_dimensions[r].height = 20
 
+    # 2行目：発行日
     r += 1
     ws.merge_cells(start_row=r, start_column=6, end_row=r, end_column=8)
-    ws.cell(r, 6, f"発行日：{header_info['issue_date']}").font = font_reg
-    ws.cell(r, 6).alignment = Alignment(horizontal="right", vertical="center")
+    set_cell_safe(
+        r, 6,
+        val=f"発行日：{header_info['issue_date']}",
+        font=font_reg,
+        alignment=Alignment(horizontal="right", vertical="center"),
+    )
     ws.row_dimensions[r].height = 15
 
+    # 3行目：得意先 ／ 自社名
     r += 1
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
-    c_cust = ws.cell(r, 1, f"{header_info['customer']} 御中" if header_info["customer"] else " 御中")
-    c_cust.font = Font(name="Meiryo UI", size=10.5, bold=True)
+    customer_text = f"{header_info['customer']} 御中" if header_info["customer"] else " 御中"
+    set_cell_safe(
+        r, 1,
+        val=customer_text,
+        font=Font(name="Meiryo UI", size=10.5, bold=True),
+    )
     for col in range(1, 5):
-        ws.cell(r, col).border = Border(bottom=thin)
+        set_cell_safe(r, col, border=Border(bottom=thin))
 
     ws.merge_cells(start_row=r, start_column=6, end_row=r, end_column=8)
-    ws.cell(r, 6, COMPANY_INFO["name"]).font = font_bold
+    set_cell_safe(r, 6, val=COMPANY_INFO["name"], font=font_bold)
     ws.row_dimensions[r].height = 18
 
+    # 4行目：受注番号 ／ 住所
     r += 1
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
-    ws.cell(r, 1, f"受注番号：{header_info['order_no']}").font = font_reg
+    set_cell_safe(r, 1, val=f"受注番号：{header_info['order_no']}", font=font_reg)
     ws.merge_cells(start_row=r, start_column=6, end_row=r, end_column=8)
-    ws.cell(r, 6, f"{COMPANY_INFO['zip']} {COMPANY_INFO['address']}").font = font_small
+    set_cell_safe(r, 6, val=f"{COMPANY_INFO['zip']} {COMPANY_INFO['address']}", font=font_small)
     ws.row_dimensions[r].height = 14
 
+    # 5行目：書名① ／ TEL
     r += 1
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=4)
-    ws.cell(r, 1, f"書名① ：{header_info['book1']}").font = font_reg
+    set_cell_safe(r, 1, val=f"書名① ：{header_info['book1']}", font=font_reg)
     ws.merge_cells(start_row=r, start_column=6, end_row=r, end_column=8)
-    ws.cell(r, 6, COMPANY_INFO["tel"]).font = font_small
+    set_cell_safe(r, 6, val=COMPANY_INFO["tel"], font=font_small)
     ws.row_dimensions[r].height = 14
 
+    # 6行目：書名② ／ 受領印枠
     r += 1
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=5)
-    ws.cell(r, 1, f"書名② ：{header_info['book2']}").font = font_reg
+    set_cell_safe(r, 1, val=f"書名② ：{header_info['book2']}", font=font_reg)
     if is_receipt:
-        ws.cell(r, 8, "受領印").font = font_small
-        ws.cell(r, 8).alignment = Alignment(horizontal="center", vertical="center")
-        ws.cell(r, 8).border = Border(top=thin, bottom=thin, left=thin, right=thin)
+        set_cell_safe(
+            r, 8,
+            val="受領印",
+            font=font_small,
+            alignment=Alignment(horizontal="center", vertical="center"),
+            border=Border(top=thin, bottom=thin, left=thin, right=thin),
+        )
     ws.row_dimensions[r].height = 18
 
+    # 7行目：明細ヘッダー1行目
     r += 1
     ws.merge_cells(start_row=r, start_column=2, end_row=r, end_column=3)
     hdr1_map = {1: "日付", 2: "品名", 4: "結束数", 5: "本数", 6: "部数", 7: "単価(税抜)", 8: "金額(税抜)"}
     for col in range(1, 9):
-        cell = ws.cell(r, col, hdr1_map.get(col, ""))
-        cell.font = font_small
-        cell.fill = fill_hdr
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-        cell.border = Border(
-            top=med,
-            bottom=thin,
-            left=med if col == 1 else thin,
-            right=med if col == 8 else thin,
+        val_h1 = hdr1_map.get(col) if col in hdr1_map else None
+        set_cell_safe(
+            r, col,
+            val=val_h1,
+            font=font_small,
+            fill=fill_hdr,
+            alignment=Alignment(horizontal="center", vertical="center"),
+            border=Border(
+                top=med,
+                bottom=thin,
+                left=med if col == 1 else thin,
+                right=med if col == 8 else thin,
+            ),
         )
     ws.row_dimensions[r].height = 15
 
+    # 8行目：明細ヘッダー2行目
     r += 1
     ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=2)
     ws.merge_cells(start_row=r, start_column=3, end_row=r, end_column=6)
     ws.merge_cells(start_row=r, start_column=7, end_row=r, end_column=8)
     hdr2_map = {1: "納品先名", 3: "住所1・住所2", 7: "摘要"}
     for col in range(1, 9):
-        cell = ws.cell(r, col, hdr2_map.get(col, ""))
-        cell.font = font_small
-        cell.fill = fill_hdr
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-        cell.border = Border(
-            top=thin,
-            bottom=med,
-            left=med if col == 1 else thin,
-            right=med if col == 8 else thin,
+        val_h2 = hdr2_map.get(col) if col in hdr2_map else None
+        set_cell_safe(
+            r, col,
+            val=val_h2,
+            font=font_small,
+            fill=fill_hdr,
+            alignment=Alignment(horizontal="center", vertical="center"),
+            border=Border(
+                top=thin,
+                bottom=med,
+                left=med if col == 1 else thin,
+                right=med if col == 8 else thin,
+            ),
         )
     ws.row_dimensions[r].height = 15
 
+    # 明細5枠（2行1データ × 5 = 10行）
     for slot_idx in range(5):
         r1 = r + 1 + slot_idx * 2
         r2 = r1 + 1
@@ -556,66 +606,89 @@ def build_excel_slip_block(ws, start_row, is_receipt, header_info, page_items, i
         ws.merge_cells(start_row=r2, start_column=7, end_row=r2, end_column=8)
 
         for col in range(1, 9):
-            c1 = ws.cell(r1, col)
-            c1.font = font_reg
-            c1.border = Border(
-                top=thin,
-                bottom=dotted,
-                left=med if col == 1 else thin,
-                right=med if col == 8 else thin,
+            set_cell_safe(
+                r1, col,
+                font=font_reg,
+                border=Border(
+                    top=thin,
+                    bottom=dotted,
+                    left=med if col == 1 else thin,
+                    right=med if col == 8 else thin,
+                ),
             )
-            c2 = ws.cell(r2, col)
-            c2.font = font_small
-            c2.border = Border(
-                top=dotted,
-                bottom=thin,
-                left=med if col == 1 else thin,
-                right=med if col == 8 else thin,
+            set_cell_safe(
+                r2, col,
+                font=font_small,
+                border=Border(
+                    top=dotted,
+                    bottom=thin,
+                    left=med if col == 1 else thin,
+                    right=med if col == 8 else thin,
+                ),
             )
 
         if slot_idx < len(page_items):
             item = page_items[slot_idx]
-            ws.cell(r1, 1, item["date"]).alignment = Alignment(horizontal="center", vertical="center")
-            ws.cell(r1, 2, item["item_name"]).alignment = Alignment(horizontal="left", vertical="center")
+            set_cell_safe(r1, 1, val=item["date"], alignment=Alignment(horizontal="center", vertical="center"))
+            set_cell_safe(r1, 2, val=item["item_name"], alignment=Alignment(horizontal="left", vertical="center"))
 
             for col_i, key in [(4, "bundles"), (5, "pieces"), (6, "copies"), (7, "unit_price"), (8, "amount_raw")]:
                 num_v = parse_number(item[key])
-                cell = ws.cell(r1, col_i, num_v if num_v is not None else item[key])
-                if isinstance(num_v, (int, float)):
-                    cell.number_format = "#,##0"
-                cell.alignment = Alignment(horizontal="right", vertical="center")
+                set_cell_safe(
+                    r1, col_i,
+                    val=num_v if num_v is not None else item[key],
+                    num_format="#,##0" if isinstance(num_v, (int, float)) else None,
+                    alignment=Alignment(horizontal="right", vertical="center"),
+                )
 
-            ws.cell(r2, 1, item["dest_name"]).alignment = Alignment(horizontal="left", vertical="center")
-            ws.cell(r2, 3, f"{item['addr1']} {item['addr2']}".strip()).alignment = Alignment(horizontal="left", vertical="center")
-            ws.cell(r2, 7, item["note"]).alignment = Alignment(horizontal="left", vertical="center")
+            set_cell_safe(r2, 1, val=item["dest_name"], alignment=Alignment(horizontal="left", vertical="center"))
+            set_cell_safe(r2, 3, val=f"{item['addr1']} {item['addr2']}".strip(), alignment=Alignment(horizontal="left", vertical="center"))
+            set_cell_safe(r2, 7, val=item["note"], alignment=Alignment(horizontal="left", vertical="center"))
 
+    # フッター
     rf = r + 11
     ws.row_dimensions[rf].height = 28
     ws.merge_cells(start_row=rf, start_column=1, end_row=rf, end_column=5)
     ws.merge_cells(start_row=rf, start_column=6, end_row=rf, end_column=7)
 
-    c_rem = ws.cell(rf, 1, f"【備考】{header_info['remarks']}")
-    c_rem.font = font_small
-    c_rem.alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+    set_cell_safe(
+        rf, 1,
+        val=f"【備考】{header_info['remarks']}",
+        font=font_small,
+        alignment=Alignment(horizontal="left", vertical="top", wrap_text=True),
+    )
+    set_cell_safe(
+        rf, 6,
+        val="合計金額（税抜）",
+        font=font_bold,
+        alignment=Alignment(horizontal="center", vertical="center"),
+    )
 
-    c_tot_lbl = ws.cell(rf, 6, "合計金額（税抜）")
-    c_tot_lbl.font = font_bold
-    c_tot_lbl.alignment = Alignment(horizontal="center", vertical="center")
-
-    c_tot_val = ws.cell(rf, 8, total_amount if is_last_page else "次頁へ続く")
-    c_tot_val.font = font_total
     if is_last_page:
-        c_tot_val.number_format = "¥#,##0"
-        c_tot_val.alignment = Alignment(horizontal="right", vertical="center")
+        set_cell_safe(
+            rf, 8,
+            val=total_amount,
+            font=font_total,
+            num_format="¥#,##0",
+            alignment=Alignment(horizontal="right", vertical="center"),
+        )
     else:
-        c_tot_val.alignment = Alignment(horizontal="center", vertical="center")
+        set_cell_safe(
+            rf, 8,
+            val="次頁へ続く",
+            font=font_total,
+            alignment=Alignment(horizontal="center", vertical="center"),
+        )
 
     for col in range(1, 9):
-        ws.cell(rf, col).border = Border(
-            top=med,
-            bottom=med,
-            left=med if col in (1, 6) else thin,
-            right=med if col in (5, 8) else thin,
+        set_cell_safe(
+            rf, col,
+            border=Border(
+                top=med,
+                bottom=med,
+                left=med if col in (1, 6) else thin,
+                right=med if col in (5, 8) else thin,
+            ),
         )
 
     return rf
@@ -654,7 +727,8 @@ def generate_excel_bytes(header_info, items):
         cut_row = end_top + 1
         ws.row_dimensions[cut_row].height = 14
         ws.merge_cells(start_row=cut_row, start_column=1, end_row=cut_row, end_column=8)
-        c_cut = ws.cell(cut_row, 1, "- - - - - - - - - - - - - - - - ✂ キ リ ト リ 線 - - - - - - - - - - - - - - - -")
+        c_cut = ws.cell(cut_row, 1)
+        c_cut.value = "- - - - - - - - - - - - - - - - ✂ キ リ ト リ 線 - - - - - - - - - - - - - - - -"
         c_cut.font = Font(name="Meiryo UI", size=7, color="666666")
         c_cut.alignment = Alignment(horizontal="center", vertical="center")
 
