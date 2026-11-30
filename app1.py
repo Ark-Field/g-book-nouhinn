@@ -317,7 +317,7 @@ def extract_delivery_subtable_rows(record: dict):
 
 
 # ==========================================
-# 5. PDF 生成（ReportLab：A4縦・上余白+1cm・ブルー基調・くっきり太字）
+# 5. PDF 生成（ReportLab：A4縦・上余白+1cm・ブルー基調・くっきり太字・タイトル14pt）
 # ==========================================
 def fmt_num_display(val_str):
     num = parse_number(val_str)
@@ -341,7 +341,7 @@ def draw_slip_half(
     total_pages,
 ):
     """
-    1面分（納品書 または 受領書）をブルー基調・くっきり太字で描画する。
+    1面分（納品書 または 受領書）をブルー基調・くっきり太字・タイトル14ptで描画する。
     """
     page_w, _ = A4
     margin_x = 24
@@ -355,12 +355,13 @@ def draw_slip_half(
 
     doc_title = "受 領 書" if is_receipt else "納 品 書"
 
-    # タイトル帯（ブルー基調）
+    # タイトル（14pt・くっきり太字・ブルー基調）
     c.setFillColor(navy)
-    c.drawCentredString(page_w / 2, y_top - 18, doc_title)
+    c.setFont(BOLD_FONT_NAME, 14)
+    c.drawCentredString(page_w / 2, y_top - 19, doc_title)
     c.setStrokeColor(royal_blue)
     c.setLineWidth(1.2)
-    c.line(page_w / 2 - 58, y_top - 21, page_w / 2 + 58, y_top - 21)
+    c.line(page_w / 2 - 64, y_top - 22.5, page_w / 2 + 64, y_top - 22.5)
 
     # ページ番号・発行日（右上）
     c.setFillColor(ink_dark)
@@ -405,12 +406,12 @@ def draw_slip_half(
         c.setFont(BOLD_FONT_NAME, 6.5)
         c.drawCentredString(stamp_x + stamp_w / 2, stamp_y + stamp_h - 8, "受領印")
 
-    # 明細テーブル設定（half_height に収まるよう高さを調整）
+    # 明細テーブル設定
     table_top = y_top - 82
     hdr_h = 12
     row1_h = 15
     row2_h = 13.5
-    slot_h = row1_h + row2_h  # 28.5pt * 5 = 142.5pt
+    slot_h = row1_h + row2_h
 
     col_w = [48, 232, 42, 42, 50, 56, usable_w - (48 + 232 + 42 + 42 + 50 + 56)]
     col_x = [margin_x]
@@ -428,7 +429,6 @@ def draw_slip_half(
     c.setLineWidth(0.5)
     c.line(margin_x, table_top - hdr_h, margin_x + usable_w, table_top - hdr_h)
 
-    # 1行目ヘッダー文字・縦線
     headers_r1 = ["日付", "品名", "結束数", "本数", "部数", "単価(税抜)", "金額(税抜)"]
     c.setFillColor(colors.white)
     c.setFont(BOLD_FONT_NAME, 7.2)
@@ -438,7 +438,6 @@ def draw_slip_half(
             c.line(col_x[i], table_top, col_x[i], table_top - hdr_h)
         c.drawCentredString(col_x[i] + col_w[i] / 2, table_top - hdr_h + 3.5, h_text)
 
-    # 2行目ヘッダー文字・縦線
     r2_x = [margin_x, margin_x + 140, margin_x + 396, margin_x + usable_w]
     headers_r2 = ["納品先名", "住所1・住所2", "摘要"]
     for i, h_text in enumerate(headers_r2):
@@ -447,14 +446,12 @@ def draw_slip_half(
             c.line(r2_x[i], table_top - hdr_h, r2_x[i], table_top - hdr_h * 2)
         c.drawCentredString((r2_x[i] + r2_x[i + 1]) / 2, table_top - hdr_h * 2 + 3.5, h_text)
 
-    # 明細5枠描画
     curr_y = table_top - hdr_h * 2
     for slot_idx in range(5):
         y_r1_top = curr_y
         y_r1_bot = curr_y - row1_h
         y_r2_bot = curr_y - slot_h
 
-        # 交互背景色で視認性アップ
         if slot_idx % 2 == 1:
             c.setFillColor(zebra_blue_bg)
             c.rect(margin_x, y_r2_bot, usable_w, slot_h, fill=1, stroke=0)
@@ -499,7 +496,6 @@ def draw_slip_half(
 
         curr_y = y_r2_bot
 
-    # フッター：備考欄（左側）＋ 合計金額欄（右側・ブルー基調・くっきり太字）
     footer_h = 28
     footer_bot = curr_y - footer_h
     remarks_w = usable_w - 168
@@ -528,23 +524,21 @@ def draw_slip_half(
     total_str = f"¥ {total_amount:,}" if is_last_page else "（次ページへ続く）"
     c.drawRightString(margin_x + usable_w - 6, footer_bot + 6.5, total_str)
 
-    # 下端境界の目安維持（half_height 内に収まるよう確認）
     _ = y_top - half_height
 
 
 def generate_pdf_bytes(header_info, items):
     """
     A4縦・上下2面（納品書/受領書）・5明細ごと自動改ページのPDFを生成する。
-    上余白を1cm（約28.35pt）追加し、ブルー基調・くっきり太字で描画。
+    上余白を1cm（約28.35pt）追加し、ブルー基調・くっきり太字・タイトル14ptで描画。
     """
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=A4)
-    page_w, page_h = A4  # 595.27 x 841.89 pt
+    page_w, page_h = A4
 
-    top_extra_margin = 1.0 * cm  # ご要望の上余白 +1cm
+    top_extra_margin = 1.0 * cm
     top_start_y = page_h - 8 - top_extra_margin
 
-    # 中央キリトリ線位置（上余白+1cm分を少し下げて上下均等バランスに調整）
     mid_y = (top_start_y + 10) / 2
     upper_half_h = top_start_y - (mid_y + 6)
     lower_start_y = mid_y - 6
@@ -569,7 +563,6 @@ def generate_pdf_bytes(header_info, items):
             total_pages,
         )
 
-        # 中央切り取り線（ブルー基調）
         c.setStrokeColor(colors.HexColor("#1D4ED8"))
         c.setLineWidth(0.6)
         c.setDash(4, 3)
@@ -602,7 +595,7 @@ def generate_pdf_bytes(header_info, items):
 # 6. Excel 生成（OpenPyXL：A4縦 1ページ収まり・MergedCell安全処理）
 # ==========================================
 def build_excel_slip_block(ws, start_row, is_receipt, header_info, page_items, is_last_page, total_amount, page_idx, total_pages):
-    font_title = Font(name="Meiryo UI", size=13, bold=True, color="1E3A8A")
+    font_title = Font(name="Meiryo UI", size=14, bold=True, color="1E3A8A")
     font_bold = Font(name="Meiryo UI", size=9, bold=True, color="1E3A8A")
     font_reg = Font(name="Meiryo UI", size=8.5, bold=True, color="0F172A")
     font_small = Font(name="Meiryo UI", size=7.5, bold=True, color="0F172A")
