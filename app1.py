@@ -1,7 +1,6 @@
 import io
 import math
 import os
-import re
 import urllib.request
 from datetime import date
 
@@ -105,7 +104,7 @@ def check_password():
 
 
 # ==========================================
-# 4. ＠ポケット API 連携（前後5件抽出・1000件の壁回避）
+# 4. ＠ポケット API 連携（自動採番 field-2 対応・前後5件抽出）
 # ==========================================
 def clean_val(val) -> str:
     if val is None:
@@ -143,10 +142,10 @@ def extract_record_id(item: dict, rec_body: dict) -> str:
     return ""
 
 
-def extract_order_numeric(order_str: str) -> int:
-    """受注番号文字列から比較用の数値を抽出"""
+def extract_order_numeric(order_str: str) -> int | None:
+    """受注番号文字列から数値を抽出（数字がない場合は None）"""
     digits = "".join(ch for ch in clean_val(order_str) if ch.isdigit())
-    return int(digits) if digits else 0
+    return int(digits) if digits else None
 
 
 def sort_key_order_no(rec: dict):
@@ -155,64 +154,64 @@ def sort_key_order_no(rec: dict):
     num = extract_order_numeric(raw)
     rec_id_str = clean_val(rec.get("_recordId", ""))
     rec_id = int(rec_id_str) if rec_id_str.isdigit() else 0
-    return (num, raw, rec_id)
+    return (num if num is not None else -1, raw, rec_id)
 
 
-def _fetch_by_query(url: str, headers: dict, where_clause: str, max_fetch: int = 400) -> list[dict]:
-    """指定クエリでページング取得する内部ヘルパー"""
-    results = []
-    limit = 100
-    offset = 0
+def _parse_response_records(data: dict) -> list[dict]:
+    raw_items = data.get("records", data.get("Data", data.get("Records", [])))
+    if not isinstance(raw_items, list):
+        return []
 
-    while offset < max_fetch:
-        q_parts = []
-        if where_clause:
-            q_parts.append(where_clause)
-        q_parts.append(f"order by field-2 desc limit {limit} offset {offset}")
-        resp = requests.get(url, headers=headers, params={"query": " ".join(q_parts)}, timeout=20)
+    parsed = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        rec_body = item.get("record", {})
+        if not isinstance(rec_body, dict):
+            rec_body = {}
+        rec_id = extract_record_id(item, rec_body)
+        merged = {**item, **rec_body}
+        merged["_recordId"] = rec_id
+        merged["_detail_url"] = (
+            f"{POCKET_BASE_URL}/apps/{APP_ID}/records/{rec_id}/detail" if rec_id else ""
+        )
+        parsed.append(merged)
+    return parsed
 
-        # order by field-2 が非対応の場合は order by なしでフォールバック
-        if resp.status_code != 200:
-            fb_parts = []
-            if where_clause:
-                fb_parts.append(where_clause)
-            fb_parts.append(f"limit {limit} offset {offset}")
-            resp = requests.get(url, headers=headers, params={"query": " ".join(fb_parts)}, timeout=20)
 
-        if resp.status_code != 200:
-            raise RuntimeError(f"APIエラー ({resp.status_code}): {resp.text}")
+def _query_records_safe(url: str, headers: dict, where_expr: str, low_num: int, high_num: int, limit: int = 100) -> list[dict]:
+    """
+    自動採番フィールド（field-2）向けに安全なクエリを組み立てて取得する。
+    数値リテラル -> 文字列クォート -> order by なしの順でフォールバック。
+    """
+    queries_to_try = [
+        f"{where_expr} order by field-2 desc limit {limit} offset 0",
+        f"{where_expr} limit {limit} offset 0",
+    ]
 
-        data = resp.json()
-        raw_items = data.get("records", data.get("Data", data.get("Records", [])))
-        if not raw_items:
-            break
+    last_err = ""
+    for q in queries_to_try:
+        resp = requests.get(url, headers=headers, params={"query": q}, timeout=20)
+        if resp.status_code == 200:
+            return _parse_response_records(resp.json())
+        last_err = f"APIエラー ({resp.status_code}): {resp.text}"
 
-        for item in raw_items:
-            if not isinstance(item, dict):
-                continue
-            rec_body = item.get("record", {})
-            if not isinstance(rec_body, dict):
-                rec_body = {}
-            rec_id = extract_record_id(item, rec_body)
-            merged = {**item, **rec_body}
-            merged["_recordId"] = rec_id
-            merged["_detail_url"] = (
-                f"{POCKET_BASE_URL}/apps/{APP_ID}/records/{rec_id}/detail" if rec_id else ""
-            )
-            results.append(merged)
+    # 数値リテラルで失敗した場合、文字列クォート版も試す
+    quoted_expr = f'field-2 >= "{low_num}" and field-2 <= "{high_num}"'
+    for q in [f"{quoted_expr} order by field-2 desc limit {limit} offset 0", f"{quoted_expr} limit {limit} offset 0"]:
+        resp = requests.get(url, headers=headers, params={"query": q}, timeout=20)
+        if resp.status_code == 200:
+            return _parse_response_records(resp.json())
+        last_err = f"APIエラー ({resp.status_code}): {resp.text}"
 
-        if len(raw_items) < limit:
-            break
-        offset += limit
-
-    return results
+    raise RuntimeError(last_err)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def search_surrounding_records(target_order: str, window: int = 5):
     """
-    指定した受注番号を中心に、前後 window 件（合計最大 window*2 + 1 件）を取得して
-    受注番号降順で返す。1000件の壁回避のためプレフィックスや部分一致で候補を絞り込む。
+    自動採番フィールド field-2 の数値範囲（>= / <=）で前後レコードを取得し、
+    受注番号の降順で前後 window 件（計最大 11 件）を返す。
     """
     q_clean = target_order.strip()
     if not q_clean:
@@ -221,28 +220,23 @@ def search_surrounding_records(target_order: str, window: int = 5):
     if not POCKET_API_KEY:
         raise RuntimeError("Secrets に [pocket] api_key が設定されていません。")
 
+    target_num = extract_order_numeric(q_clean)
+    if target_num is None:
+        raise ValueError("自動採番フィールド（field-2）の検索には数字の受注番号を入力してください。")
+
     url = f"{POCKET_BASE_URL}/api/apps/{APP_ID}/records"
     headers = {
         "X-At-Pocket-API-Key": POCKET_API_KEY,
         "Accept": "application/json",
     }
 
-    candidates = []
-    # 1) 数字連番の場合、上位桁プレフィックス（末尾2桁を除いた共通部）で広めに取得して前後を確実に拾う
-    m = re.match(r"^(.*?)(\d+)$", q_clean)
-    if m and len(m.group(2)) >= 3:
-        prefix_part = m.group(1) + m.group(2)[:-2]
-        safe_pref = prefix_part.replace('"', '\\"')
-        candidates.extend(_fetch_by_query(url, headers, f'field-2 like "{safe_pref}"', max_fetch=500))
+    # 欠番を考慮して少し広め（±15）に取得し、ソート後に前後 window 件を切り出す
+    pad = max(window * 3, 15)
+    low_num = max(0, target_num - pad)
+    high_num = target_num + pad
 
-    # 2) 上記で十分集まらなかった場合、さらに1桁短いプレフィックスまたは入力文字列そのもので補完
-    if len(candidates) < (window * 2 + 1):
-        if m and len(m.group(2)) >= 4:
-            shorter_pref = (m.group(1) + m.group(2)[:-3]).replace('"', '\\"')
-            candidates.extend(_fetch_by_query(url, headers, f'field-2 like "{shorter_pref}"', max_fetch=500))
-        else:
-            safe_q = q_clean.replace('"', '\\"')
-            candidates.extend(_fetch_by_query(url, headers, f'field-2 like "{safe_q}"', max_fetch=300))
+    where_expr = f"field-2 >= {low_num} and field-2 <= {high_num}"
+    candidates = _query_records_safe(url, headers, where_expr, low_num, high_num, limit=100)
 
     # 重複除外
     seen = set()
@@ -254,42 +248,24 @@ def search_surrounding_records(target_order: str, window: int = 5):
         seen.add(key)
         unique_recs.append(r)
 
-    # 受注番号が高い順（降順）にソート
+    # 受注番号（数値）が高い順（降順）に並べる
     unique_recs.sort(key=sort_key_order_no, reverse=True)
 
     if not unique_recs:
         return [], 0
 
-    # 指定された受注番号に最も近い位置（中心インデックス）を特定
-    target_num = extract_order_numeric(q_clean)
+    # 指定番号に最も近い中心レコードを特定
     center_idx = None
-
-    # 完全一致を最優先
     for idx, r in enumerate(unique_recs):
-        if clean_val(r.get("field-2", "")) == q_clean:
+        if extract_order_numeric(r.get("field-2", "")) == target_num:
             center_idx = idx
             break
 
-    # 数値一致を次に優先
-    if center_idx is None and target_num > 0:
-        for idx, r in enumerate(unique_recs):
-            if extract_order_numeric(r.get("field-2", "")) == target_num:
-                center_idx = idx
-                break
-
-    # 部分一致または数値が最も近いレコードを中心にする
     if center_idx is None:
-        for idx, r in enumerate(unique_recs):
-            if q_clean in clean_val(r.get("field-2", "")):
-                center_idx = idx
-                break
-    if center_idx is None and target_num > 0:
         center_idx = min(
             range(len(unique_recs)),
-            key=lambda i: abs(extract_order_numeric(unique_recs[i].get("field-2", "")) - target_num),
+            key=lambda i: abs((extract_order_numeric(unique_recs[i].get("field-2", "")) or 0) - target_num),
         )
-    if center_idx is None:
-        center_idx = 0
 
     start_idx = max(0, center_idx - window)
     end_idx = min(len(unique_recs), center_idx + window + 1)
@@ -833,7 +809,6 @@ def main():
 
     st.title("📄 納品書・受領書 発行システム（APPID: 48）")
 
-    # URLクエリ ?ord=xxxx があれば初期値として反映
     url_ord = st.query_params.get("ord", "")
 
     with st.sidebar:
@@ -841,7 +816,7 @@ def main():
         order_query = st.text_input(
             "受注番号を入力（前後5件を表示）",
             value=url_ord,
-            placeholder="例: 2026001",
+            placeholder="例: 12345",
         )
         if st.button("🔄 再検索（キャッシュ更新）", type="primary", use_container_width=True):
             st.cache_data.clear()
@@ -852,7 +827,6 @@ def main():
         issue_date_str = issue_date_val.strftime("%Y年%m月%d日")
         remarks_input = st.text_area("備考（フッター印字）", height=90, placeholder="自由入力（最大2行目安）")
 
-    # 受注番号が未入力の間はブランク表示
     if not order_query.strip():
         st.info("👈 左側の「受注番号を入力」欄に受注番号を入力すると、指定番号とその前後5件が表示されます。")
         return
@@ -868,12 +842,14 @@ def main():
         st.warning(f"受注番号「{order_query}」およびその周辺のデータが見つかりませんでした。")
         return
 
+    target_num = extract_order_numeric(order_query)
     options = []
     for rec in records:
         o_no = clean_val(rec.get("field-2", ""))
         cust = clean_val(rec.get("field-11", ""))
         b1 = clean_val(rec.get("field-16", ""))
-        marker = "★ " if o_no == order_query.strip() else ""
+        is_exact = (target_num is not None and extract_order_numeric(o_no) == target_num) or (o_no == order_query.strip())
+        marker = "★ " if is_exact else ""
         options.append(f"{marker}受注番号: {o_no} ｜ {cust} ｜ {b1}")
 
     selected_idx = st.selectbox(
@@ -895,7 +871,6 @@ def main():
     detail_url = selected_rec.get("_detail_url", "")
     items = extract_delivery_subtable_rows(selected_rec)
 
-    # プレビュー上部タイトル＆＠ポケット詳細リンクボタン
     head_col1, head_col2 = st.columns([4, 1.5])
     with head_col1:
         st.subheader("📋 出力内容プレビュー（区分「納品」のみ）")
